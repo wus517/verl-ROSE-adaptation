@@ -134,6 +134,7 @@ outputs
 
 # .sh files
 run_rose_new.sh
+some_sh
 
 # other files
 TreePO

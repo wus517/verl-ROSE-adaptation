@@ -371,6 +371,7 @@ actor_rollout_ref:
       enable: false
       num_trajectories: null
       epsilon: 0.5
+      root_prefetch_per_worker: 0
       top_k: 20
       embedding_path: null
       embedding_meta_path: null

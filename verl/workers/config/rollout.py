@@ -85,6 +85,7 @@ class RoseRolloutConfig(BaseConfig):
     enable: bool = False
     num_trajectories: Optional[int] = None
     epsilon: float = 0.5
+    root_prefetch_per_worker: int = 0
     top_k: int = 20
     embedding_path: Optional[str] = None
     embedding_meta_path: Optional[str] = None
@@ -98,6 +99,8 @@ class RoseRolloutConfig(BaseConfig):
             raise ValueError(f"ROSE num_trajectories must be positive, got {self.num_trajectories}")
         if not 0.0 <= self.epsilon <= 1.0:
             raise ValueError(f"ROSE epsilon must be in [0, 1], got {self.epsilon}")
+        if self.root_prefetch_per_worker < 0:
+            raise ValueError(f"ROSE root_prefetch_per_worker must be non-negative, got {self.root_prefetch_per_worker}")
         if self.top_k < 2:
             raise ValueError(f"ROSE top_k must be at least 2, got {self.top_k}")
         if self.semantic_device != "cpu":

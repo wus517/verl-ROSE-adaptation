@@ -54,14 +54,8 @@ def _select_branch(trajectories: list[_Trajectory]) -> tuple[int, int] | None:
     return best_trajectory, best_position
 
 
-def _choose_branch(
-    trajectories: list[_Trajectory],
-    rng: random.Random,
-    epsilon: float,
-) -> tuple[int, int] | None:
-    if not trajectories or rng.random() < epsilon:
-        return None
-    return _select_branch(trajectories)
+def _plan_root_restarts(num_trajectories: int, rng: random.Random, epsilon: float) -> list[bool]:
+    return [True, *(rng.random() < epsilon for _ in range(1, num_trajectories))]
 
 
 def _validate_policy_versions(trajectories: list[_Trajectory], expected_version: int) -> None:
@@ -110,6 +104,7 @@ class RoseAgentLoopWorkerTQBase(AgentLoopWorkerTQBase):
             raise ValueError("ROSE embedding_path must point to a prepared normalized embedding table")
 
         self.rose_config = rose_config
+        self._prefetched_roots: set[asyncio.Task[Any]] = set()
         self.semantic_scorer = SemanticEntropyScorer(
             rose_config.embedding_path,
             metadata_path=rose_config.embedding_meta_path,
@@ -138,7 +133,11 @@ class RoseAgentLoopWorkerTQBase(AgentLoopWorkerTQBase):
         uid = str(prompt["uid"])
         partition_id = "train"
         await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "running"})
-        postprocess_tasks: list[asyncio.Task] = []
+        postprocess_tasks: list[asyncio.Task[Any]] = []
+        prefetched_roots: dict[int, asyncio.Task[Any]] = {}
+        pending_generation: set[asyncio.Task[Any]] = set()
+        stopped = False
+        cancellation: asyncio.CancelledError | None = None
         try:
             agent_name = prompt.pop("agent_name", "single_turn_agent")
             if agent_name != "single_turn_agent":
@@ -165,10 +164,25 @@ class RoseAgentLoopWorkerTQBase(AgentLoopWorkerTQBase):
             global_steps = int(prompt.get("global_steps", trajectory["step"]))
             expected_policy_version = global_steps - 1
             rng = random.Random(_seed_for_prompt(self.rollout_config.seed, uid, global_steps))
+            root_restarts = _plan_root_restarts(num_trajectories, rng, self.rose_config.epsilon)
+            prefetch_limit = self.rose_config.root_prefetch_per_worker
+            next_prefetch_id = 1
             trajectories: list[_Trajectory] = []
 
-            for trajectory_id in range(num_trajectories):
-                selected_branch = _choose_branch(trajectories, rng, self.rose_config.epsilon)
+            async def generate(trajectory_id: int, prefix_ids: list[int], prefix_logprobs: list[float]):
+                if stopped:
+                    raise asyncio.CancelledError
+                return await agent_loop.generate_from_prefix(
+                    request_id=f"rose-{uid}-{trajectory_id}",
+                    prompt_ids=prompt_ids,
+                    prefix_ids=prefix_ids,
+                    prefix_logprobs=prefix_logprobs,
+                    sampling_params=run_sampling_params,
+                    priority=int(prompt.get("priority", 0)),
+                )
+
+            for trajectory_id, planned_root in enumerate(root_restarts):
+                selected_branch = None if planned_root else _select_branch(trajectories)
                 root_restart = selected_branch is None
                 if root_restart:
                     parent_trajectory_id = None
@@ -195,14 +209,25 @@ class RoseAgentLoopWorkerTQBase(AgentLoopWorkerTQBase):
                 #     f"prefix_len={len(prefix_ids)}",
                 #     flush=True,
                 # )
-                output, topk_ids, topk_logprobs, topk_valid_mask = await agent_loop.generate_from_prefix(
-                    request_id=f"rose-{uid}-{trajectory_id}",
-                    prompt_ids=prompt_ids,
-                    prefix_ids=prefix_ids,
-                    prefix_logprobs=prefix_logprobs,
-                    sampling_params=run_sampling_params,
-                    priority=int(prompt.get("priority", 0)),
-                )
+                generation = prefetched_roots.get(trajectory_id)
+                if generation is None:
+                    # The current leaf must always be able to submit, even with all prefetch slots in use.
+                    generation = asyncio.create_task(generate(trajectory_id, prefix_ids, prefix_logprobs))
+                    pending_generation.add(generation)
+
+                next_prefetch_id = max(next_prefetch_id, trajectory_id + 1)
+                while next_prefetch_id < num_trajectories and len(self._prefetched_roots) < prefetch_limit:
+                    if root_restarts[next_prefetch_id]:
+                        task = asyncio.create_task(generate(next_prefetch_id, [], []))
+                        prefetched_roots[next_prefetch_id] = task
+                        self._prefetched_roots.add(task)
+                        pending_generation.add(task)
+                    next_prefetch_id += 1
+
+                output, topk_ids, topk_logprobs, topk_valid_mask = await asyncio.shield(generation)
+                pending_generation.remove(generation)
+                prefetched_roots.pop(trajectory_id, None)
+                self._prefetched_roots.discard(generation)
                 # print(
                 #     "[ROSE_PROGRESS]",
                 #     f"file={__file__}",
@@ -277,24 +302,45 @@ class RoseAgentLoopWorkerTQBase(AgentLoopWorkerTQBase):
                     asyncio.create_task(self._agent_loop_postprocess(item.output, False, **postprocess_kwargs))
                 )
 
-            postprocess_results = await asyncio.gather(*postprocess_tasks, return_exceptions=True)
-            errors = [result for result in postprocess_results if isinstance(result, BaseException)]
-            if errors:
-                for error in errors:
+        except asyncio.CancelledError as error:
+            stopped = True
+            cancellation = error
+        except Exception:
+            stopped = True
+            logger.exception("Error generating ROSE tree uid=%s", uid)
+
+        async def settle_tree() -> None:
+            # Keep the prompt running until no sibling can generate or write to TQ after terminal status.
+            await asyncio.gather(*pending_generation, return_exceptions=True)
+            self._prefetched_roots.difference_update(prefetched_roots.values())
+            status = "failure" if stopped else "finished"
+            for result in await asyncio.gather(*postprocess_tasks, return_exceptions=True):
+                if isinstance(result, BaseException):
                     logger.error(
                         "Error postprocessing ROSE tree uid=%s",
                         uid,
-                        exc_info=(type(error), error, error.__traceback__),
+                        exc_info=(type(result), result, result.__traceback__),
                     )
+                    status = "failure"
+            if cancellation is not None:
                 status = "failure"
-            else:
-                status = "finished"
-            await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": status})
-        except Exception:
-            logger.exception("Error generating ROSE tree uid=%s", uid)
-            if postprocess_tasks:
-                await asyncio.gather(*postprocess_tasks, return_exceptions=True)
-            await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"})
+            try:
+                await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": status})
+            except Exception:
+                if status == "failure":
+                    raise
+                logger.exception("Error marking ROSE tree finished uid=%s", uid)
+                await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"})
+
+        settlement = asyncio.create_task(settle_tree())
+        while not settlement.done():
+            try:
+                await asyncio.shield(settlement)
+            except asyncio.CancelledError as error:
+                cancellation = error
+        settlement.result()
+        if cancellation is not None:
+            raise cancellation
 
 
 RoseAgentLoopWorkerTQ = ray.remote(RoseAgentLoopWorkerTQBase)

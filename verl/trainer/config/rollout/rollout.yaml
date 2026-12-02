@@ -290,6 +290,9 @@ rose:
   # Probability of restarting generation from the root instead of branching.
   epsilon: 0.5
 
+  # Extra root requests per worker, including results waiting to be committed. Zero disables prefetch.
+  root_prefetch_per_worker: 0
+
   # Number of token candidates used for semantic entropy.
   top_k: 20
 

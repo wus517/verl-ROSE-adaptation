@@ -19,6 +19,7 @@ def test_rose_rollout_config_accepts_enabled_cpu_configuration():
         ({"num_trajectories": 0}, "num_trajectories"),
         ({"epsilon": -0.1}, "epsilon"),
         ({"epsilon": 1.1}, "epsilon"),
+        ({"root_prefetch_per_worker": -1}, "root_prefetch_per_worker"),
         ({"top_k": 1}, "top_k"),
         ({"semantic_device": "npu"}, "semantic_device"),
         ({"semantic_chunk_size": 0}, "semantic_chunk_size"),
