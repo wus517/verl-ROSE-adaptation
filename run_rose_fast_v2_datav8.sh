@@ -2,7 +2,7 @@
 set -x
 
 # ROSE fast v2 | Qwen3.5-9B | datav8 | vLLM | FSDP2 | Ascend
-# 从 some_sh/run_rose_datav8.sh 派生，启用 3 → 5 → 8 流式分叉。
+# 从 some_sh/run_rose_datav8.sh 派生，默认启用 4 → 6 → 8 流式分叉。
 # 请从部署了 rose_fast_v2 源码的仓库目录启动。
 # dependency: NPU vllm==0.18.0, vllm-ascend@<54879467>, transformers@<cc7ab9be>
 
@@ -151,8 +151,11 @@ pip install "accelerate>=1.6.0" -i https://pypi.tuna.tsinghua.edu.cn/simple
 python -c "import accelerate; print(accelerate.__version__)"
 # ==========================ROSE配置=================================
 
-ROSE_STAGE1_TOKENS=${ROSE_STAGE1_TOKENS:-512}
-ROSE_STAGE2_TOKENS=${ROSE_STAGE2_TOKENS:-1024}
+ROSE_ROOT_TRAJECTORIES=${ROSE_ROOT_TRAJECTORIES:-4}
+ROSE_STAGE1_BRANCH_COUNT=${ROSE_STAGE1_BRANCH_COUNT:-2}
+ROSE_STAGE2_BRANCH_COUNT=${ROSE_STAGE2_BRANCH_COUNT:-2}
+ROSE_STAGE1_TOKENS=${ROSE_STAGE1_TOKENS:-2000}
+ROSE_STAGE2_TOKENS=${ROSE_STAGE2_TOKENS:-3000}
 ROSE_ALPHA=${ROSE_ALPHA:-0.5} #
 ROSE_TOP_K=${ROSE_TOP_K:-20}
 ROSE_SEMANTIC_CHUNK_SIZE=${ROSE_SEMANTIC_CHUNK_SIZE:-256}
@@ -475,6 +478,9 @@ if [ "${NODE_RANK}" = "0" ]; then
                 actor_rollout_ref.rollout.rose.enable=true \
                 actor_rollout_ref.rollout.rose.num_trajectories="$ROLLOUT_N" \
                 actor_rollout_ref.rollout.rose.staged_branching=true \
+                actor_rollout_ref.rollout.rose.root_trajectories="$ROSE_ROOT_TRAJECTORIES" \
+                actor_rollout_ref.rollout.rose.stage1_branch_count="$ROSE_STAGE1_BRANCH_COUNT" \
+                actor_rollout_ref.rollout.rose.stage2_branch_count="$ROSE_STAGE2_BRANCH_COUNT" \
                 actor_rollout_ref.rollout.rose.stage1_tokens="$ROSE_STAGE1_TOKENS" \
                 actor_rollout_ref.rollout.rose.stage2_tokens="$ROSE_STAGE2_TOKENS" \
                 actor_rollout_ref.rollout.rose.top_k="$ROSE_TOP_K" \

@@ -102,8 +102,12 @@ class RoseAgentLoopWorkerTQBase(AgentLoopWorkerTQBase):
             raise ValueError("ROSE embedding_path must point to a prepared normalized embedding table")
 
         if rose_config.staged_branching:
-            if self.rollout_config.n != 8 or rose_config.num_trajectories not in (None, 8):
-                raise ValueError("ROSE staged branching requires exactly 8 trajectories")
+            total = rose_config.staged_trajectory_count
+            if total != self.rollout_config.n or rose_config.num_trajectories not in (None, total):
+                raise ValueError(
+                    f"ROSE staged trajectory counts sum to {total}; they must match rollout.n "
+                    f"({self.rollout_config.n}) and any explicit rose.num_trajectories ({rose_config.num_trajectories})"
+                )
             if not 0 < rose_config.stage1_tokens < rose_config.stage2_tokens <= self.rollout_config.response_length:
                 raise ValueError("ROSE staged branching requires 0 < stage1_tokens < stage2_tokens <= response_length")
 
@@ -164,8 +168,11 @@ class RoseAgentLoopWorkerTQBase(AgentLoopWorkerTQBase):
             expected_policy_version = global_steps - 1
             priority = int(prompt.get("priority", 0))
             if self.rose_config.staged_branching:
-                if num_trajectories != 8:
-                    raise ValueError("ROSE staged branching requires exactly 8 trajectories per prompt")
+                total = self.rose_config.staged_trajectory_count
+                if num_trajectories != total:
+                    raise ValueError(
+                        f"ROSE staged trajectory counts sum to {total}, but the prompt requested {num_trajectories}"
+                    )
                 trajectories = await sample_staged_trajectories(
                     agent_loop,
                     self.semantic_scorer,
@@ -174,6 +181,9 @@ class RoseAgentLoopWorkerTQBase(AgentLoopWorkerTQBase):
                     prompt_ids=prompt_ids,
                     sampling_params=run_sampling_params,
                     priority=priority,
+                    root_trajectories=self.rose_config.root_trajectories,
+                    stage1_branch_count=self.rose_config.stage1_branch_count,
+                    stage2_branch_count=self.rose_config.stage2_branch_count,
                     s1=self.rose_config.stage1_tokens,
                     s2=self.rose_config.stage2_tokens,
                 )

@@ -72,6 +72,9 @@ async def sample_staged_trajectories(
     prompt_ids: list[int],
     sampling_params: dict[str, Any],
     priority: int,
+    root_trajectories: int,
+    stage1_branch_count: int,
+    stage2_branch_count: int,
     s1: int,
     s2: int,
 ) -> list[Trajectory]:
@@ -168,19 +171,18 @@ async def sample_staged_trajectories(
             start_leaf(next_checkpoints)
 
     try:
-        stage_started = time.perf_counter()
-        for _ in range(3):
-            start_leaf((s1, s2))
-        await expand(s1, 2, (s2,))
-        stage1_seconds = time.perf_counter() - stage_started
-        stage_started = time.perf_counter()
-        await expand(s2, 3, ())
-        stage2_seconds = time.perf_counter() - stage_started
+        stages = [(length, count) for length, count in ((s1, stage1_branch_count), (s2, stage2_branch_count)) if count]
+        for _ in range(root_trajectories):
+            start_leaf(tuple(length for length, _ in stages))
+        waits = {}
+        for index, (length, count) in enumerate(stages):
+            stage_started = time.perf_counter()
+            await expand(length, count, tuple(later_length for later_length, _ in stages[index + 1 :]))
+            stage_number = 1 if length == s1 else 2
+            waits[f"rose_stage{stage_number}_wait_seconds"] = time.perf_counter() - stage_started
         await asyncio.wait([leaf.task for leaf in leaves])
         trajectories = [leaf.task.result() for leaf in leaves]
-        trajectories[0].output.extra_fields.update(
-            rose_stage1_wait_seconds=stage1_seconds, rose_stage2_wait_seconds=stage2_seconds
-        )
+        trajectories[0].output.extra_fields.update(waits)
         return trajectories
     except (Exception, asyncio.CancelledError):
         # Do not cancel Ray RPCs whose engine requests may still be running.

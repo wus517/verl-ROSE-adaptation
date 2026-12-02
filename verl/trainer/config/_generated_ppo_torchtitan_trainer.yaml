@@ -338,8 +338,11 @@ actor_rollout_ref:
       exclude_semantic_diagonal: true
       validation_mode: independent
       staged_branching: false
-      stage1_tokens: 512
-      stage2_tokens: 1024
+      root_trajectories: 4
+      stage1_branch_count: 2
+      stage2_branch_count: 2
+      stage1_tokens: 2000
+      stage2_tokens: 3000
     checkpoint_engine:
       _target_: verl.workers.config.CheckpointEngineConfig
       backend: naive

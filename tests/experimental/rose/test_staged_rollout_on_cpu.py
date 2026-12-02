@@ -35,7 +35,7 @@ def _chunk(ids, values, start, end):
     return _as_object_ref(pack_rose_checkpoint(ids, logprobs, 2, start, end))
 
 
-def _worker(monkeypatch, stream, final):
+def _worker(monkeypatch, stream, final, *, n=8, **counts):
     server = SimpleNamespace(
         generate_with_checkpoints=SimpleNamespace(remote=stream), generate=SimpleNamespace(remote=final)
     )
@@ -54,7 +54,7 @@ def _worker(monkeypatch, stream, final):
         results[kwargs["session_id"]] = output
 
     monkeypatch.setattr(rose_agent_loop_tq.tq, "async_kv_put", put)
-    rollout = SimpleNamespace(n=8, response_length=9, full_determinism=True, name="vllm")
+    rollout = SimpleNamespace(n=n, response_length=9, full_determinism=True, name="vllm")
     client = LLMServerClient(SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=rollout)))
     client._acquire_server = acquire
     client._release_server = lambda server_id, request_id: released.append(request_id)
@@ -64,7 +64,7 @@ def _worker(monkeypatch, stream, final):
     agent.build_prompt = build_prompt
     worker = RoseAgentLoopWorkerTQBase.__new__(RoseAgentLoopWorkerTQBase)
     worker.rollout_config = rollout
-    worker.rose_config = RoseRolloutConfig(staged_branching=True, stage1_tokens=3, stage2_tokens=6, top_k=2)
+    worker.rose_config = RoseRolloutConfig(staged_branching=True, stage1_tokens=3, stage2_tokens=6, top_k=2, **counts)
     worker._scorer_lock = asyncio.Lock()
     worker._make_agent_loop = lambda: agent
     worker._agent_loop_postprocess = postprocess
@@ -120,7 +120,9 @@ def test_stages_use_frozen_prefixes_and_launch_children_while_parents_are_runnin
                 all_children_started.set()
             return _output([index + 100])
 
-        worker, statuses, results, released = _worker(monkeypatch, stream, final)
+        worker, statuses, results, released = _worker(
+            monkeypatch, stream, final, root_trajectories=3, stage1_branch_count=2, stage2_branch_count=3
+        )
         await asyncio.wait_for(_sample(worker), timeout=3)
         assert statuses == ["running", "finished"]
         assert requests == expected_input
@@ -141,22 +143,41 @@ def test_stages_use_frozen_prefixes_and_launch_children_while_parents_are_runnin
     asyncio.run(run())
 
 
-def test_all_early_ends_with_no_finite_scores_fill_both_rounds_from_root(monkeypatch):
-    async def stream(*, request_id, prompt_ids, **kwargs):
+@pytest.mark.parametrize(
+    ("n", "counts", "expected_checkpoints"),
+    [
+        (8, {}, [(3, 6)] * 4 + [(6,)] * 2 + [()] * 2),
+        (
+            6,
+            {"root_trajectories": 2, "stage1_branch_count": 3, "stage2_branch_count": 1},
+            [(3, 6)] * 2 + [(6,)] * 3 + [()],
+        ),
+        (4, {"root_trajectories": 2, "stage1_branch_count": 0}, [(6,)] * 2 + [()] * 2),
+        (3, {"root_trajectories": 2, "stage1_branch_count": 1, "stage2_branch_count": 0}, [(3,)] * 2 + [()]),
+        (2, {"root_trajectories": 2, "stage1_branch_count": 0, "stage2_branch_count": 0}, [()] * 2),
+    ],
+)
+def test_staged_counts_with_early_ends_and_root_fallbacks(monkeypatch, n, counts, expected_checkpoints):
+    requested = {}
+
+    async def stream(*, request_id, prompt_ids, checkpoints, **kwargs):
         assert prompt_ids == [999]
         index = int(request_id.rsplit("-", 1)[1])
+        requested[index] = checkpoints
         ids = [index + 10]
         yield _chunk(ids, [float("nan")], 0, 1)
         yield _as_object_ref(_output(ids))
 
     async def final(*, request_id, prompt_ids, **kwargs):
         assert prompt_ids == [999]
+        requested[int(request_id.rsplit("-", 1)[1])] = ()
         return _output([200])
 
-    worker, statuses, results, _ = _worker(monkeypatch, stream, final)
+    worker, statuses, results, _ = _worker(monkeypatch, stream, final, n=n, **counts)
     asyncio.run(asyncio.wait_for(_sample(worker), timeout=3))
     assert statuses == ["running", "finished"]
-    assert len(results) == 8
+    assert len(results) == n
+    assert [requested[index] for index in range(n)] == expected_checkpoints
     assert all(output.extra_fields["rose_tree_metadata"]["root_restart"] for output in results.values())
 
 
@@ -193,6 +214,6 @@ def test_failure_drains_siblings_before_publishing_terminal_status(monkeypatch, 
             await task
         assert statuses == ["running", "failure"]
         assert not results
-        assert sorted(released) == [f"rose-q-{i}" for i in range(3)]
+        assert sorted(released) == [f"rose-q-{i}" for i in range(4)]
 
     asyncio.run(asyncio.wait_for(run(), timeout=3))

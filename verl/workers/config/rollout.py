@@ -93,8 +93,15 @@ class RoseRolloutConfig(BaseConfig):
     exclude_semantic_diagonal: bool = True
     validation_mode: str = "independent"
     staged_branching: bool = False
-    stage1_tokens: int = 512
-    stage2_tokens: int = 1024
+    root_trajectories: int = 4
+    stage1_branch_count: int = 2
+    stage2_branch_count: int = 2
+    stage1_tokens: int = 2000
+    stage2_tokens: int = 3000
+
+    @property
+    def staged_trajectory_count(self) -> int:
+        return self.root_trajectories + self.stage1_branch_count + self.stage2_branch_count
 
     def __post_init__(self) -> None:
         if self.num_trajectories is not None and self.num_trajectories < 1:
@@ -109,8 +116,15 @@ class RoseRolloutConfig(BaseConfig):
             raise ValueError(f"ROSE semantic_chunk_size must be positive, got {self.semantic_chunk_size}")
         if self.validation_mode != "independent":
             raise ValueError(f"ROSE currently supports validation_mode='independent', got {self.validation_mode!r}")
-        if self.staged_branching and not 0 < self.stage1_tokens < self.stage2_tokens:
-            raise ValueError("ROSE staged branching requires 0 < stage1_tokens < stage2_tokens")
+        if self.staged_branching:
+            if self.root_trajectories < 1:
+                raise ValueError("ROSE staged branching requires root_trajectories >= 1")
+            if min(self.stage1_branch_count, self.stage2_branch_count) < 0:
+                raise ValueError(
+                    "ROSE staged branching requires non-negative stage1_branch_count and stage2_branch_count"
+                )
+            if not 0 < self.stage1_tokens < self.stage2_tokens:
+                raise ValueError("ROSE staged branching requires 0 < stage1_tokens < stage2_tokens")
         if self.enable and not self.embedding_path:
             raise ValueError("ROSE embedding_path is required when rollout.rose.enable=true")
 
