@@ -154,6 +154,8 @@ def test_compute_rose_rollout_metrics_ignores_padding_and_reports_timing():
             "rose_branch_pos": 0,
             "rose_semantic_entropy_max": 0.4,
             "rose_topk_payload_bytes": 100,
+            "rose_stage1_wait_seconds": 1.5,
+            "rose_stage2_wait_seconds": 2.5,
         },
         {
             "rose_tree_metadata": {"path_node_ids": [0, 2, 3]},
@@ -177,3 +179,5 @@ def test_compute_rose_rollout_metrics_ignores_padding_and_reports_timing():
     assert metrics["rose/semantic_entropy_max"] == pytest.approx(0.8)
     assert metrics["rose/semantic_tokens_per_second"] == pytest.approx(12.0)
     assert metrics["rose/semantic_score_fraction_of_generation"] == pytest.approx(0.25)
+    assert metrics["timing/rose_stage1_wait_mean"] == pytest.approx(1.5)
+    assert metrics["timing/rose_stage2_wait_mean"] == pytest.approx(2.5)

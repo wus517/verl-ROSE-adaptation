@@ -5,7 +5,6 @@ import math
 import os
 import random
 import time
-from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -16,21 +15,14 @@ from verl.experimental.agent_loop.agent_loop import DictConfigWrap
 from verl.experimental.rose import tree_advantage as _tree_advantage  # noqa: F401
 from verl.experimental.rose.rose_agent_loop import RoseAgentLoop
 from verl.experimental.rose.semantic_entropy import SemanticEntropyScorer
+from verl.experimental.rose.staged_rollout import Trajectory as _Trajectory
+from verl.experimental.rose.staged_rollout import sample_staged_trajectories
 from verl.experimental.rose.tree import BranchRecord, finalize_tree
 from verl.trainer.ppo.v1.agent_loop_tq import AgentLoopManagerTQ, AgentLoopWorkerTQBase, apply_greedy_sampling_params
 from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
-
-
-@dataclass
-class _Trajectory:
-    output: Any
-    semantic_entropy: np.ndarray
-    parent_trajectory_id: int | None
-    branch_pos: int
-    root_restart: bool
 
 
 def _seed_for_prompt(base_seed: int, uid: str, global_steps: int) -> int:
@@ -109,6 +101,13 @@ class RoseAgentLoopWorkerTQBase(AgentLoopWorkerTQBase):
         if not rose_config.embedding_path:
             raise ValueError("ROSE embedding_path must point to a prepared normalized embedding table")
 
+        if rose_config.staged_branching:
+            if self.rollout_config.n != 8 or rose_config.num_trajectories not in (None, 8):
+                raise ValueError("ROSE staged branching requires exactly 8 trajectories")
+            if not 0 < rose_config.stage1_tokens < rose_config.stage2_tokens <= self.rollout_config.response_length:
+                raise ValueError("ROSE staged branching requires 0 < stage1_tokens < stage2_tokens <= response_length")
+
+        self._scorer_lock = asyncio.Lock()
         self.rose_config = rose_config
         self.semantic_scorer = SemanticEntropyScorer(
             rose_config.embedding_path,
@@ -158,101 +157,29 @@ class RoseAgentLoopWorkerTQBase(AgentLoopWorkerTQBase):
             if not do_sample:
                 apply_greedy_sampling_params(run_sampling_params)
             run_sampling_params["logprobs"] = int(self.rose_config.top_k)
-            # run_sampling_params["logprobs"] = 0
 
             agent_loop = self._make_agent_loop()
             prompt_ids = await agent_loop.build_prompt(prompt["raw_prompt"])
             global_steps = int(prompt.get("global_steps", trajectory["step"]))
             expected_policy_version = global_steps - 1
-            rng = random.Random(_seed_for_prompt(self.rollout_config.seed, uid, global_steps))
-            trajectories: list[_Trajectory] = []
-
-            for trajectory_id in range(num_trajectories):
-                selected_branch = _choose_branch(trajectories, rng, self.rose_config.epsilon)
-                root_restart = selected_branch is None
-                if root_restart:
-                    parent_trajectory_id = None
-                    branch_pos = 0
-                    prefix_ids: list[int] = []
-                    prefix_logprobs: list[float] = []
-                    prefix_entropy = np.empty(0, dtype=np.float32)
-                else:
-                    parent_trajectory_id, branch_pos = selected_branch
-                    parent = trajectories[parent_trajectory_id]
-                    prefix_ids = parent.output.response_ids[:branch_pos]
-                    prefix_logprobs = parent.output.response_logprobs[:branch_pos]
-                    prefix_entropy = parent.semantic_entropy[:branch_pos]
-                # print(
-                #     "[ROSE_PROGRESS]",
-                #     f"file={__file__}",
-                #     f"pid={os.getpid()}",
-                #     f"uid={uid}",
-                #     f"trajectory={trajectory_id + 1}/{num_trajectories}",
-                #     "phase=generate_start",
-                #     f"root_restart={root_restart}",
-                #     f"parent_trajectory_id={parent_trajectory_id}",
-                #     f"branch_pos={branch_pos}",
-                #     f"prefix_len={len(prefix_ids)}",
-                #     flush=True,
-                # )
-                output, topk_ids, topk_logprobs, topk_valid_mask = await agent_loop.generate_from_prefix(
-                    request_id=f"rose-{uid}-{trajectory_id}",
+            priority = int(prompt.get("priority", 0))
+            if self.rose_config.staged_branching:
+                if num_trajectories != 8:
+                    raise ValueError("ROSE staged branching requires exactly 8 trajectories per prompt")
+                trajectories = await sample_staged_trajectories(
+                    agent_loop,
+                    self.semantic_scorer,
+                    self._scorer_lock,
+                    uid=uid,
                     prompt_ids=prompt_ids,
-                    prefix_ids=prefix_ids,
-                    prefix_logprobs=prefix_logprobs,
                     sampling_params=run_sampling_params,
-                    priority=int(prompt.get("priority", 0)),
+                    priority=priority,
+                    s1=self.rose_config.stage1_tokens,
+                    s2=self.rose_config.stage2_tokens,
                 )
-                # print(
-                #     "[ROSE_PROGRESS]",
-                #     f"file={__file__}",
-                #     f"pid={os.getpid()}",
-                #     f"uid={uid}",
-                #     f"trajectory={trajectory_id + 1}/{num_trajectories}",
-                #     "phase=generate_finished",
-                #     f"response_len={len(output.response_ids)}",
-                #     f"generation_seconds={float(output.metrics.generate_sequences):.3f}",
-                #     flush=True,
-                # )
-                semantic_score_started = time.perf_counter()
-                continuation_entropy = self.semantic_scorer.score(topk_ids, topk_logprobs, topk_valid_mask)
-                # if topk_ids.shape[1] == 0:
-                #     continuation_entropy = np.full(
-                #         len(output.response_ids) - len(prefix_ids),
-                #         -np.inf,
-                #         dtype=np.float32,
-                #     )
-                # else:
-                #     continuation_entropy = self.semantic_scorer.score(
-                #         topk_ids,
-                #         topk_logprobs,
-                #         topk_valid_mask,
-                #     )
-                    
-                semantic_score_seconds = time.perf_counter() - semantic_score_started
-                continuation_entropy[np.asarray(topk_valid_mask).sum(axis=1) < 2] = -np.inf
-                semantic_entropy = np.concatenate([prefix_entropy, continuation_entropy])
-                finite_entropy = semantic_entropy[np.isfinite(semantic_entropy)]
-                output.extra_fields.update(
-                    {
-                        "rose_semantic_score_seconds": semantic_score_seconds,
-                        "rose_generation_seconds": float(output.metrics.generate_sequences),
-                        "rose_prefix_reuse_tokens": len(prefix_ids),
-                        "rose_new_generated_tokens": len(output.response_ids) - len(prefix_ids),
-                        "rose_root_restart": root_restart,
-                        "rose_branch_pos": branch_pos,
-                        "rose_semantic_entropy_max": (float(finite_entropy.max()) if finite_entropy.size else None),
-                        "rose_topk_payload_bytes": topk_ids.nbytes + topk_logprobs.nbytes + topk_valid_mask.nbytes,
-                    }
-                )
-                trajectories.append(
-                    _Trajectory(
-                        output=output,
-                        semantic_entropy=semantic_entropy,
-                        parent_trajectory_id=parent_trajectory_id,
-                        branch_pos=branch_pos,
-                        root_restart=root_restart,
-                    )
+            else:
+                trajectories = await self._sample_serial(
+                    agent_loop, uid, prompt_ids, run_sampling_params, num_trajectories, global_steps, priority
                 )
 
             _validate_policy_versions(trajectories, expected_policy_version)
@@ -277,7 +204,7 @@ class RoseAgentLoopWorkerTQBase(AgentLoopWorkerTQBase):
                     asyncio.create_task(self._agent_loop_postprocess(item.output, False, **postprocess_kwargs))
                 )
 
-            postprocess_results = await asyncio.gather(*postprocess_tasks, return_exceptions=True)
+            postprocess_results = await asyncio.shield(asyncio.gather(*postprocess_tasks, return_exceptions=True))
             errors = [result for result in postprocess_results if isinstance(result, BaseException)]
             if errors:
                 for error in errors:
@@ -290,11 +217,85 @@ class RoseAgentLoopWorkerTQBase(AgentLoopWorkerTQBase):
             else:
                 status = "finished"
             await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": status})
-        except Exception:
+        except (Exception, asyncio.CancelledError) as error:
             logger.exception("Error generating ROSE tree uid=%s", uid)
-            if postprocess_tasks:
-                await asyncio.gather(*postprocess_tasks, return_exceptions=True)
+            pending = asyncio.gather(*postprocess_tasks, return_exceptions=True)
+            cancellation = error if isinstance(error, asyncio.CancelledError) else None
+            while not pending.done():
+                try:
+                    await asyncio.shield(pending)
+                except asyncio.CancelledError as cancelled:
+                    cancellation = cancelled
             await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"})
+            if cancellation is not None:
+                raise cancellation from None
+
+    async def _sample_serial(
+        self,
+        agent_loop: RoseAgentLoop,
+        uid: str,
+        prompt_ids: list[int],
+        sampling_params: dict[str, Any],
+        num_trajectories: int,
+        global_steps: int,
+        priority: int,
+    ) -> list[_Trajectory]:
+        rng = random.Random(_seed_for_prompt(self.rollout_config.seed, uid, global_steps))
+        trajectories: list[_Trajectory] = []
+
+        for trajectory_id in range(num_trajectories):
+            selected_branch = _choose_branch(trajectories, rng, self.rose_config.epsilon)
+            root_restart = selected_branch is None
+            if root_restart:
+                parent_trajectory_id = None
+                branch_pos = 0
+                prefix_ids: list[int] = []
+                prefix_logprobs: list[float] = []
+                prefix_entropy = np.empty(0, dtype=np.float32)
+            else:
+                parent_trajectory_id, branch_pos = selected_branch
+                parent = trajectories[parent_trajectory_id]
+                prefix_ids = parent.output.response_ids[:branch_pos]
+                prefix_logprobs = parent.output.response_logprobs[:branch_pos]
+                prefix_entropy = parent.semantic_entropy[:branch_pos]
+            output, topk_ids, topk_logprobs, topk_valid_mask = await agent_loop.generate_from_prefix(
+                request_id=f"rose-{uid}-{trajectory_id}",
+                prompt_ids=prompt_ids,
+                prefix_ids=prefix_ids,
+                prefix_logprobs=prefix_logprobs,
+                sampling_params=sampling_params,
+                priority=priority,
+            )
+            semantic_score_started = time.perf_counter()
+            continuation_entropy = self.semantic_scorer.score(topk_ids, topk_logprobs, topk_valid_mask)
+
+            semantic_score_seconds = time.perf_counter() - semantic_score_started
+            continuation_entropy[np.asarray(topk_valid_mask).sum(axis=1) < 2] = -np.inf
+            semantic_entropy = np.concatenate([prefix_entropy, continuation_entropy])
+            finite_entropy = semantic_entropy[np.isfinite(semantic_entropy)]
+            output.extra_fields.update(
+                {
+                    "rose_semantic_score_seconds": semantic_score_seconds,
+                    "rose_generation_seconds": float(output.metrics.generate_sequences),
+                    "rose_prefix_reuse_tokens": len(prefix_ids),
+                    "rose_new_generated_tokens": len(output.response_ids) - len(prefix_ids),
+                    "rose_root_restart": root_restart,
+                    "rose_branch_pos": branch_pos,
+                    "rose_semantic_entropy_max": (float(finite_entropy.max()) if finite_entropy.size else None),
+                    "rose_topk_payload_bytes": topk_ids.nbytes + topk_logprobs.nbytes + topk_valid_mask.nbytes,
+                }
+            )
+            trajectories.append(
+                _Trajectory(
+                    output=output,
+                    semantic_entropy=semantic_entropy,
+                    parent_trajectory_id=parent_trajectory_id,
+                    branch_pos=branch_pos,
+                    root_restart=root_restart,
+                )
+            )
+
+        return trajectories
 
 
 RoseAgentLoopWorkerTQ = ray.remote(RoseAgentLoopWorkerTQBase)

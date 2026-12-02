@@ -154,12 +154,18 @@ def _compute_rose_rollout_metrics(
     entropy_maxima = values("rose_semantic_entropy_max")
     if entropy_maxima:
         metrics["rose/semantic_entropy_max"] = float(np.max(entropy_maxima))
+    for stage in (1, 2):
+        wait_seconds = values(f"rose_stage{stage}_wait_seconds")
+        if wait_seconds:
+            metrics[f"timing/rose_stage{stage}_wait_mean"] = float(np.mean(wait_seconds))
+            metrics[f"timing/rose_stage{stage}_wait_max"] = float(np.max(wait_seconds))
     if semantic_seconds:
         metrics["timing/rose_semantic_score_mean"] = float(np.mean(semantic_seconds))
         metrics["timing/rose_semantic_score_max"] = float(np.max(semantic_seconds))
         total_semantic_seconds = float(np.sum(semantic_seconds))
-        if total_semantic_seconds > 0 and new_tokens:
-            metrics["rose/semantic_tokens_per_second"] = float(np.sum(new_tokens) / total_semantic_seconds)
+        scored_tokens = values("rose_semantic_scored_tokens") or new_tokens
+        if total_semantic_seconds > 0 and scored_tokens:
+            metrics["rose/semantic_tokens_per_second"] = float(np.sum(scored_tokens) / total_semantic_seconds)
         total_generation_seconds = float(np.sum(generation_seconds))
         if total_generation_seconds > 0:
             metrics["rose/semantic_score_fraction_of_generation"] = total_semantic_seconds / total_generation_seconds

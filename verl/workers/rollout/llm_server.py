@@ -20,6 +20,7 @@ Utility classes for manage and request LLM servers:
 import asyncio
 import logging
 import os
+from collections.abc import Awaitable, Callable
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -32,6 +33,7 @@ from verl.utils import normalize_token_ids
 from verl.utils.ray_utils import auto_await
 from verl.utils.rollout_trace import rollout_trace_op
 from verl.utils.tracking import RLInsightLogger
+from verl.workers.rollout.logprobs import RoseCheckpoint
 from verl.workers.rollout.replica import RolloutReplica, TokenOutput, get_rollout_replica_class
 from verl.workers.rollout.router import GlobalRequestLoadBalancer  # noqa: F401
 from verl.workers.rollout.utils import update_prometheus_config
@@ -94,6 +96,52 @@ class LLMServerClient:
         if getattr(self.config.actor_rollout_ref.rollout, "full_determinism", False):
             return request_id
         return uuid4().hex
+
+    async def generate_with_checkpoints(
+        self,
+        request_id: str,
+        *,
+        prompt_ids: list[int],
+        sampling_params: dict[str, Any],
+        checkpoints: tuple[int, ...],
+        on_checkpoint: Callable[[RoseCheckpoint], Awaitable[None]],
+        priority: int = 0,
+    ) -> TokenOutput:
+        """Route one ROSE request and consume its checkpoints and final result."""
+        server_id, server = await self._acquire_server(
+            request_id,
+            prompt_ids=prompt_ids,
+            sampling_params=sampling_params,
+            priority=priority,
+        )
+        try:
+            results = server.generate_with_checkpoints.remote(
+                request_id=self._vllm_request_id(request_id),
+                prompt_ids=prompt_ids,
+                sampling_params=sampling_params,
+                checkpoints=checkpoints,
+                priority=priority,
+            )
+            final = None
+            checkpoint_error = None
+            async for result_ref in results:
+                result = await result_ref
+                if isinstance(result, RoseCheckpoint):
+                    if checkpoint_error is None:
+                        try:
+                            await on_checkpoint(result)
+                        except Exception as error:
+                            # Consume the final result before releasing the route or failing the tree.
+                            checkpoint_error = error
+                elif isinstance(result, TokenOutput):
+                    final = result
+            if checkpoint_error is not None:
+                raise checkpoint_error
+            if final is None:
+                raise RuntimeError(f"ROSE request {request_id} ended without a final result")
+            return final
+        finally:
+            self._release_server(server_id, request_id=request_id)
 
     @rollout_trace_op
     async def generate(

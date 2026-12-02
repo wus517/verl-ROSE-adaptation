@@ -305,6 +305,11 @@ rose:
   # Validation keeps the standard independent rollout distribution.
   validation_mode: independent
 
+  # Stream a fixed 3 + 2 + 3 tree. The checkpoints count tokens from the start of the response.
+  staged_branching: false
+  stage1_tokens: 512
+  stage2_tokens: 1024
+
 # Checkpoint Engine config for update weights from trainer to rollout
 checkpoint_engine:
 

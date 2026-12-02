@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -6,6 +7,33 @@ import numpy as np
 ROSE_TOPK_TOKEN_IDS_FIELD = "rose_topk_token_ids"
 ROSE_TOPK_LOGPROBS_FIELD = "rose_topk_logprobs"
 ROSE_TOPK_VALID_MASK_FIELD = "rose_topk_valid_mask"
+
+
+@dataclass(frozen=True)
+class RoseCheckpoint:
+    """A contiguous slice of newly generated tokens, relative to the request input."""
+
+    start: int
+    token_ids: list[int]
+    log_probs: list[float]
+    topk_token_ids: np.ndarray
+    topk_logprobs: np.ndarray
+    topk_valid_mask: np.ndarray
+
+
+def pack_rose_checkpoint(
+    token_ids: Sequence[int],
+    position_logprobs: Sequence[Mapping[int | str, Any]],
+    top_k: int,
+    start: int,
+    end: int,
+) -> RoseCheckpoint:
+    ids = list(token_ids[start:end])
+    candidates = position_logprobs[start:end]
+    if len(ids) != end - start or len(ids) != len(candidates):
+        raise ValueError(f"ROSE checkpoint has misaligned token and logprob rows at [{start}, {end})")
+    sampled = [_entry_logprob(row[token_id]) for token_id, row in zip(ids, candidates, strict=True)]
+    return RoseCheckpoint(start, ids, sampled, *pack_topk_logprobs(candidates, top_k))
 
 
 def normalize_requested_logprobs(value: bool | int | None) -> int | None:

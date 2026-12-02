@@ -359,6 +359,9 @@ actor_rollout_ref:
       semantic_chunk_size: 256
       exclude_semantic_diagonal: true
       validation_mode: independent
+      staged_branching: false
+      stage1_tokens: 512
+      stage2_tokens: 1024
     checkpoint_engine:
       _target_: verl.workers.config.CheckpointEngineConfig
       backend: naive

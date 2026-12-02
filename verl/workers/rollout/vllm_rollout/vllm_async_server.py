@@ -19,7 +19,8 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import aclosing
 from pprint import pprint
 from typing import Any, Callable, Optional
 
@@ -35,6 +36,7 @@ from vllm.entrypoints.openai.parser.harmony_utils import get_encoding
 from vllm.inputs import TokensPrompt
 from vllm.lora.request import LoRARequest
 from vllm.outputs import RequestOutput
+from vllm.sampling_params import RequestOutputKind
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -57,7 +59,9 @@ from verl.workers.rollout.logprobs import (
     ROSE_TOPK_LOGPROBS_FIELD,
     ROSE_TOPK_TOKEN_IDS_FIELD,
     ROSE_TOPK_VALID_MASK_FIELD,
+    RoseCheckpoint,
     normalize_requested_logprobs,
+    pack_rose_checkpoint,
     pack_topk_logprobs,
 )
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput
@@ -572,13 +576,56 @@ class vLLMHttpServer:
         priority: int = 0,
         kv_transfer_params: Optional[dict] = None,
     ) -> TokenOutput:
-        """Generate sequence with token-in-token-out.
+        """Generate sequence with token-in-token-out."""
+        async with aclosing(
+            self._generate(
+                prompt_ids,
+                sampling_params,
+                request_id,
+                image_data,
+                video_data,
+                audio_data,
+                mm_processor_kwargs,
+                priority,
+                kv_transfer_params,
+            )
+        ) as outputs:
+            return await anext(outputs)
 
-        Args:
-            kv_transfer_params: vLLM KV-transfer payload for PD requests.
-        """
+    @ray.method(num_returns="streaming")
+    async def generate_with_checkpoints(
+        self,
+        prompt_ids: list[int],
+        sampling_params: dict[str, Any],
+        request_id: str,
+        checkpoints: tuple[int, ...],
+        priority: int = 0,
+    ) -> AsyncIterator[RoseCheckpoint | TokenOutput]:
+        if not checkpoints or tuple(sorted(set(checkpoints))) != checkpoints or checkpoints[0] < 1:
+            raise ValueError("ROSE request checkpoints must be strictly increasing positive lengths")
+        if self._disaggregation_role != "null":
+            raise ValueError("ROSE checkpoint streaming requires a non-disaggregated vLLM replica")
+        async with aclosing(
+            self._generate(prompt_ids, sampling_params, request_id, priority=priority, checkpoints=checkpoints)
+        ) as outputs:
+            async for output in outputs:
+                yield output
+
+    async def _generate(
+        self,
+        prompt_ids: list[int],
+        sampling_params: dict[str, Any],
+        request_id: str,
+        image_data: Optional[list[Any]] = None,
+        video_data: Optional[list[Any]] = None,
+        audio_data: Optional[list[Any]] = None,
+        mm_processor_kwargs: Optional[dict[str, Any]] = None,
+        priority: int = 0,
+        kv_transfer_params: Optional[dict] = None,
+        checkpoints: tuple[int, ...] = (),
+    ) -> AsyncIterator[RoseCheckpoint | TokenOutput]:
         if self._disaggregation_role == "prefill" and self._pd_decode_peers and kv_transfer_params is None:
-            return await self._pd_dispatch(
+            yield await self._pd_dispatch(
                 prompt_ids,
                 sampling_params,
                 request_id,
@@ -588,6 +635,7 @@ class vLLMHttpServer:
                 mm_processor_kwargs=mm_processor_kwargs,
                 priority=priority,
             )
+            return
 
         prompt_ids = normalize_token_ids(prompt_ids)
 
@@ -625,6 +673,10 @@ class vLLMHttpServer:
             f"max_tokens {max_tokens} not in valid range [1, {max_possible_tokens}]"
         )
         sampling_params["logprobs"] = normalize_requested_logprobs(sampling_params.pop("logprobs", None))
+        if checkpoints:
+            if not sampling_params["logprobs"] or sampling_params.get("n", 1) != 1:
+                raise ValueError("ROSE checkpoint streaming requires top-k logprobs and one sample per request")
+            sampling_params["output_kind"] = RequestOutputKind.CUMULATIVE
         sampling_params.setdefault("repetition_penalty", self.config.get("repetition_penalty", 1.0))
         sampling_params.setdefault("ignore_eos", self.config.get("ignore_eos", False))
         # Inject per-request seed for deterministic sampling when full_determinism is enabled.
@@ -670,6 +722,7 @@ class vLLMHttpServer:
             logger.debug("parking request %s until weight sync completes", request_id)
             await self._resume_event.wait()
         self._admitting += 1
+        submitted_version = self.global_steps
 
         with RLInsightLogger.trace_state("vllm_generate", state_lane_id=f"replica_{self.replica_rank}"):
             generator = self.engine.generate(
@@ -683,29 +736,57 @@ class vLLMHttpServer:
             # Get final response
             final_res: Optional[RequestOutput] = None
             admitted = False
+            sent = 0
+            checkpoint_index = 0
             try:
-                async for output in generator:
-                    if not admitted:
-                        admitted = True
-                        self._admitting -= 1
-                    final_res = output
+                async with aclosing(generator):
+                    async for output in generator:
+                        if not admitted:
+                            admitted = True
+                            self._admitting -= 1
+                        final_res = output
+                        if checkpoint_index >= len(checkpoints) or not output.outputs:
+                            continue
+                        completion = output.outputs[0]
+                        if completion.finish_reason == "abort":
+                            continue
+                        available = len(completion.token_ids)
+                        while checkpoint_index < len(checkpoints) and checkpoints[checkpoint_index] <= available:
+                            end = checkpoints[checkpoint_index]
+                            yield pack_rose_checkpoint(
+                                completion.token_ids, completion.logprobs, sampling_params.logprobs, sent, end
+                            )
+                            sent = end
+                            checkpoint_index += 1
             finally:
                 if not admitted:
                     self._admitting -= 1
             assert final_res is not None
 
         extra_fields = {"global_steps": self.global_steps}
+        if checkpoints:
+            extra_fields["min_global_steps"] = submitted_version
+            extra_fields["max_global_steps"] = self.global_steps
         # Handle abort case: when the request is aborted by pause_generation(abort),
         # outputs may be empty. Return empty results with stop_reason="aborted"
         # instead of crashing with "IndexError: list index out of range".
         if not final_res.outputs:
-            return TokenOutput(
+            yield TokenOutput(
                 token_ids=[],
                 log_probs=None,
                 routed_experts=None,
                 stop_reason="aborted",
                 extra_fields=extra_fields,
             )
+            return
+
+        completion = final_res.outputs[0]
+        if checkpoints and completion.finish_reason in ("stop", "length"):
+            end = min(checkpoints[-1], len(completion.token_ids))
+            if sent < end:
+                yield pack_rose_checkpoint(
+                    completion.token_ids, completion.logprobs, sampling_params.logprobs, sent, end
+                )
 
         # Prefix-cache hit count for this request; consumers surface it as
         # OpenAI usage.prompt_tokens_details.cached_tokens.
@@ -719,7 +800,7 @@ class vLLMHttpServer:
         log_probs = None
         if sampling_params.logprobs is not None:
             log_probs = [logprobs[token_ids[i]].logprob for i, logprobs in enumerate(final_res.outputs[0].logprobs)]
-            if sampling_params.logprobs > 0:
+            if sampling_params.logprobs > 0 and not checkpoints:
                 topk_token_ids, topk_logprobs, topk_valid_mask = pack_topk_logprobs(
                     final_res.outputs[0].logprobs,
                     sampling_params.logprobs,
@@ -764,7 +845,7 @@ class vLLMHttpServer:
                 extra_fields["spec_num_draft_tokens"] = spec_decode_stats.num_draft_tokens
                 extra_fields["spec_num_accepted_tokens"] = spec_decode_stats.num_accepted_tokens
                 extra_fields["spec_num_verify_steps"] = spec_decode_stats.num_verify_steps
-        return TokenOutput(
+        yield TokenOutput(
             token_ids=token_ids,
             log_probs=log_probs,
             routed_experts=routed_experts,

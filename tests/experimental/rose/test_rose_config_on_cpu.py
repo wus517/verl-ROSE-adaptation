@@ -23,6 +23,8 @@ def test_rose_rollout_config_accepts_enabled_cpu_configuration():
         ({"semantic_device": "npu"}, "semantic_device"),
         ({"semantic_chunk_size": 0}, "semantic_chunk_size"),
         ({"validation_mode": "tree"}, "validation_mode"),
+        ({"staged_branching": True, "stage1_tokens": 0}, "stage1_tokens"),
+        ({"staged_branching": True, "stage2_tokens": 512}, "stage1_tokens"),
         ({"enable": True}, "embedding_path"),
     ],
 )
