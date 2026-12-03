@@ -308,6 +308,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
                     update_lr_scheduler=batch_idx == total_num_iterations - 1,
                     disable_auto_offload=True,
                 )
+                if tu.get_non_tensor_data(mini_batch_td, "steer_legacy_normalization", default=False):
+                    # Old actor divided each local micro-batch loss by the
+                    # accumulation count (or weighted by sample count for dynamic bsz).
+                    tu.assign_non_tensor(mini_batch_td, steer_local_mini_batch_size=len(mini_batch_td))
                 # Name the mini-batch in the trace so each iteration of this otherwise identical
                 # loop is distinguishable when the whole step is recorded (continuous mode).
                 with torch.profiler.record_function(f"mini_batch{batch_idx}"):
@@ -470,6 +474,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.actor: TrainingWorker | None = None
         self.ref: TrainingWorker | None = None
         self.rollout: BaseRollout = None
+        self.steer_metrics = None
         assert self.role in ["actor", "rollout", "ref", "actor_rollout", "actor_rollout_ref"]
         self._is_actor = self.role in ["actor", "actor_rollout", "actor_rollout_ref"]
         self._is_rollout = self.role in ["rollout", "actor_rollout", "actor_rollout_ref"]
@@ -640,7 +645,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     distillation_ppo_loss, config=actor_config, distillation_config=distillation_config
                 )
             else:
-                self.loss_fn = partial(ppo_loss, config=actor_config)
+                loss_kwargs = {"config": actor_config}
+                if actor_config.policy_loss.steer_quadrant_logging:
+                    from verl.trainer.ppo.steer_metrics import SteerV4Metrics
+
+                    self.steer_metrics = SteerV4Metrics()
+                    loss_kwargs["steer_metrics"] = self.steer_metrics
+                self.loss_fn = partial(ppo_loss, **loss_kwargs)
             self.actor = self.actor_worker_cls(config=actor_training_config)
             self.actor.reset()
             self.actor.set_loss_fn(self.loss_fn)
@@ -711,7 +722,18 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="red", role="actor_update", scheduled=True)
     @_with_routing_replay_flag(enabled=True)
     def update_actor(self, data: TensorDict) -> TensorDict:
+        if self.config.actor.policy_loss.loss_mode == "entropy_control":
+            tu.assign_non_tensor(
+                data,
+                steer_legacy_normalization=True,
+                steer_response_length=self.config.rollout.response_length,
+                calculate_entropy=False,
+            )
         output = self.actor.train_mini_batch(data=data)
+        if self.steer_metrics is not None:
+            steer_metrics = self.steer_metrics.flush(dp_group=self.actor.engine.get_data_parallel_group())
+            if output is not None:
+                tu.get(output, "metrics").update(steer_metrics)
         return output.cpu() if output is not None else None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
